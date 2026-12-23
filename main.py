@@ -66,7 +66,8 @@ class SecurityAgent:
 
 
 class ResidentCreate(BaseModel):
-    name: str = Field(min_length=1, max_length=160)
+    chi_name: str = Field(min_length=1, max_length=160)
+    eng_name: str | None = Field(default=None, max_length=160)
     room_number: str = Field(min_length=1, max_length=30)
     bed_number: int | None = Field(default=None, ge=0)
     has_dementia: bool = False
@@ -75,7 +76,8 @@ class ResidentCreate(BaseModel):
 
 
 class ResidentUpdate(BaseModel):
-    name: str | None = Field(default=None, min_length=1, max_length=160)
+    chi_name: str | None = Field(default=None, min_length=1, max_length=160)
+    eng_name: str | None = Field(default=None, max_length=160)
     room_number: str | None = Field(default=None, min_length=1, max_length=30)
     bed_number: int | None = Field(default=None, ge=0)
     has_dementia: bool | None = None
@@ -113,6 +115,24 @@ class DietaryRequirementUpdate(BaseModel):
     food_allergies: str | None = Field(default=None, max_length=2000)
     adaptive_equipment: str | None = Field(default=None, max_length=500)
     effective_date: date | None = None
+
+
+class FallCreate(BaseModel):
+    fall_datetime: datetime
+    location: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=5000)
+    injury_details: str | None = Field(default=None, max_length=3000)
+    immediate_actions: str | None = Field(default=None, max_length=3000)
+    reported_by: str | None = Field(default=None, max_length=160)
+
+
+class FallUpdate(BaseModel):
+    fall_datetime: datetime | None = None
+    location: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=5000)
+    injury_details: str | None = Field(default=None, max_length=3000)
+    immediate_actions: str | None = Field(default=None, max_length=3000)
+    reported_by: str | None = Field(default=None, max_length=160)
 
 
 class TherapyGroupCreate(BaseModel):
@@ -169,6 +189,15 @@ def execute(query):
         raise HTTPException(status_code=502, detail="Database operation failed.") from exc
 
 
+def execute_count(query) -> int:
+    try:
+        response = query.execute()
+        return response.count or 0
+    except Exception as exc:
+        logger.exception("Database operation failed")
+        raise HTTPException(status_code=502, detail="Database operation failed.") from exc
+
+
 def get_one(table: str, column: str, value: int):
     rows = execute(
         database().table(table).select("*").eq(column, value).limit(1)
@@ -189,7 +218,7 @@ def ensure_bed_available(
     query = (
         database()
         .table("residents")
-        .select("resident_id,name")
+        .select("resident_id,chi_name")
         .eq("room_number", room_number)
         .eq("bed_number", bed_number)
         .eq("status", "active")
@@ -200,7 +229,7 @@ def ensure_bed_available(
     if conflicts:
         raise HTTPException(
             status_code=409,
-            detail=f"Room {room_number}, bed {bed_number} is already assigned to {conflicts[0]['name']}.",
+            detail=f"Room {room_number}, bed {bed_number} is already assigned to {conflicts[0]['chi_name']}.",
         )
 
 
@@ -242,9 +271,36 @@ def root():
 @app.get("/health")
 def health():
     if supabase is None:
-        return {"status": "degraded", "database": "not_configured", "safety_check": "local"}
+        return {
+            "status": "degraded",
+            "database": "not_configured",
+            "schema": "unknown",
+            "safety_check": "local",
+        }
     execute(database().table("residents").select("resident_id").limit(1))
-    return {"status": "healthy", "database": "connected", "safety_check": "local"}
+    try:
+        execute(
+            database()
+            .table("fall")
+            .select(
+                "fall_id,resident_id,fall_datetime,location,description,"
+                "injury_details,immediate_actions,reported_by,created_at"
+            )
+            .limit(0)
+        )
+    except HTTPException:
+        return {
+            "status": "degraded",
+            "database": "connected",
+            "schema": "out_of_sync",
+            "safety_check": "local",
+        }
+    return {
+        "status": "healthy",
+        "database": "connected",
+        "schema": "current",
+        "safety_check": "local",
+    }
 
 
 @app.post("/security/check")
@@ -263,8 +319,45 @@ def check_security(payload: dict):
 
 
 @app.get("/dashboard")
-def dashboard(on_date: date = Query(default_factory=date.today)):
+def dashboard(
+    on_date: date = Query(default_factory=date.today),
+    timezone_offset_minutes: int = Query(default=0, ge=-840, le=840),
+):
     db = database()
+    fall_day_start = datetime.combine(on_date, time.min, tzinfo=timezone.utc) + timedelta(
+        minutes=timezone_offset_minutes
+    )
+    fall_day_end = fall_day_start + timedelta(days=1)
+    fall_filters = (
+        db.table("fall")
+        .select("fall_id", count="exact", head=True)
+        .gte("fall_datetime", fall_day_start.isoformat())
+        .lt("fall_datetime", fall_day_end.isoformat())
+    )
+    falls_today = execute_count(fall_filters)
+    recent_falls = execute(
+        db.table("fall")
+        .select("fall_id,resident_id,fall_datetime,location,description,injury_details")
+        .gte("fall_datetime", fall_day_start.isoformat())
+        .lt("fall_datetime", fall_day_end.isoformat())
+        .order("fall_datetime", desc=True)
+        .limit(5)
+    )
+    fall_resident_ids = sorted({row["resident_id"] for row in recent_falls})
+    fall_residents = (
+        execute(
+            db.table("residents")
+            .select("resident_id,chi_name,eng_name,room_number")
+            .in_("resident_id", fall_resident_ids)
+        )
+        if fall_resident_ids
+        else []
+    )
+    fall_resident_by_id = {row["resident_id"]: row for row in fall_residents}
+    recent_falls = [
+        {**fall, **fall_resident_by_id.get(fall["resident_id"], {})}
+        for fall in recent_falls
+    ]
     session_rows = execute(
         db.table("sessions")
         .select("*")
@@ -286,7 +379,7 @@ def dashboard(on_date: date = Query(default_factory=date.today)):
     )
     residents = execute(
         db.table("residents")
-        .select("resident_id,name,room_number,bed_number,status")
+        .select("resident_id,chi_name,eng_name,room_number,bed_number,status")
         .eq("status", "active")
         .limit(1000)
     )
@@ -320,7 +413,7 @@ def dashboard(on_date: date = Query(default_factory=date.today)):
             alerts.append(
                 {
                     "type": "bed_occupancy",
-                    "resident": ", ".join(row["name"] for row in occupants),
+                    "resident": ", ".join(row["chi_name"] for row in occupants),
                     "room_number": room_number,
                     "message": f"Bed {bed_number} is assigned to {len(occupants)} residents",
                 }
@@ -351,7 +444,7 @@ def dashboard(on_date: date = Query(default_factory=date.today)):
                 alerts.append(
                     {
                         "type": "transfer",
-                        "resident": resident.get("name", "Resident"),
+                        "resident": resident.get("chi_name", "Resident"),
                         "room_number": resident.get("room_number", ""),
                         "message": "Transfer is not marked complete",
                     }
@@ -364,7 +457,7 @@ def dashboard(on_date: date = Query(default_factory=date.today)):
                 alerts.append(
                     {
                         "type": "dietary",
-                        "resident": resident.get("name", "Resident"),
+                        "resident": resident.get("chi_name", "Resident"),
                         "room_number": resident.get("room_number", ""),
                         "message": "Review dietary requirements before this session",
                     }
@@ -392,6 +485,8 @@ def dashboard(on_date: date = Query(default_factory=date.today)):
         "active_residents": len(residents),
         "sessions_today": len(session_rows),
         "residents_scheduled": len(enrollments),
+        "falls_today": falls_today,
+        "recent_falls": recent_falls,
         "transfers_pending": sum(alert["type"] == "transfer" for alert in alerts),
         "dietary_alerts": sum(alert["type"] == "dietary" for alert in alerts),
         "scheduling_conflicts": sum(alert["type"] == "schedule" for alert in alerts),
@@ -407,13 +502,51 @@ def list_residents(
     status: ResidentStatus | None = None,
 ):
     db = database()
-    query = db.table("residents").select("*").order("name").limit(500)
+    query = db.table("residents").select("*").order("chi_name").limit(500)
     if search:
         check_text(search)
-        query = query.ilike("name", f"%{search}%")
+        query = query.ilike("chi_name", f"%{search}%")
     if status:
         query = query.eq("status", status)
     return execute(query)
+
+
+@app.get("/falls")
+def list_falls():
+    db = database()
+    page_size = 500
+    fall_rows = []
+    offset = 0
+    while True:
+        page = execute(
+            db.table("fall")
+            .select(
+                "fall_id,resident_id,fall_datetime,location,description,"
+                "injury_details,immediate_actions,reported_by,created_at"
+            )
+            .order("fall_id")
+            .range(offset, offset + page_size - 1)
+        )
+        fall_rows.extend(page)
+        if len(page) < page_size:
+            break
+        offset += page_size
+
+    resident_ids = sorted({row["resident_id"] for row in fall_rows})
+    residents = []
+    for offset in range(0, len(resident_ids), page_size):
+        residents.extend(
+            execute(
+                db.table("residents")
+                .select("resident_id,chi_name,eng_name,room_number,bed_number")
+                .in_("resident_id", resident_ids[offset : offset + page_size])
+            )
+        )
+    resident_by_id = {row["resident_id"]: row for row in residents}
+    return [
+        {**fall, **resident_by_id.get(fall["resident_id"], {})}
+        for fall in fall_rows
+    ]
 
 
 @app.get("/residents/candidates")
@@ -428,7 +561,7 @@ def resident_candidates(
         db.table("residents")
         .select("*")
         .eq("status", "active")
-        .order("name")
+        .order("chi_name")
         .limit(500)
     )
     existing = execute(
@@ -524,10 +657,19 @@ def resident_summary(resident_id: int):
         .order("effective_date", desc=True)
         .limit(1)
     )
+    fall_history = execute(
+        database()
+        .table("fall")
+        .select("*")
+        .eq("resident_id", resident_id)
+        .order("fall_datetime", desc=True)
+        .limit(20)
+    )
     return {
         **resident,
         "latest_profile": profiles[0] if profiles else None,
         "latest_diet": diets[0] if diets else None,
+        "fall_history": fall_history,
         "cognitive_groups": [
             {
                 **group_by_id.get(session["group_id"], {}),
@@ -642,6 +784,29 @@ def add_dietary_requirement(resident_id: int, requirement: DietaryRequirementCre
     return rows[0]
 
 
+@app.post("/residents/{resident_id}/falls", status_code=201)
+def add_fall_report(resident_id: int, fall: FallCreate):
+    get_one("residents", "resident_id", resident_id)
+    payload = {**json_payload(fall), "resident_id": resident_id}
+    rows = execute(database().table("fall").insert(payload))
+    return rows[0]
+
+
+@app.patch("/falls/{fall_id}")
+def update_fall_report(fall_id: int, updates: FallUpdate):
+    get_one("fall", "fall_id", fall_id)
+    payload = updates.model_dump(mode="json", exclude_unset=True)
+    if not payload:
+        raise HTTPException(status_code=400, detail="No fall fields were provided.")
+    rows = execute(
+        database()
+        .table("fall")
+        .update(payload)
+        .eq("fall_id", fall_id)
+    )
+    return rows[0] if rows else get_one("fall", "fall_id", fall_id)
+
+
 @app.patch("/dietary-requirements/{diet_id}")
 def update_dietary_requirement(diet_id: int, updates: DietaryRequirementUpdate):
     get_one("dietary_requirements", "diet_id", diet_id)
@@ -744,7 +909,7 @@ def list_enrollments(session_id: int):
         execute(
             database()
             .table("residents")
-            .select("resident_id,name,room_number,bed_number,requires_wheelchair")
+            .select("resident_id,chi_name,eng_name,room_number,bed_number,requires_wheelchair")
             .in_("resident_id", resident_ids)
         )
         if resident_ids
@@ -808,6 +973,18 @@ def update_enrollment(enrollment_id: int, updates: EnrollmentUpdate):
         .eq("enrollment_id", enrollment_id)
     )
     return rows[0] if rows else get_one("session_enrollments", "enrollment_id", enrollment_id)
+
+
+@app.delete("/enrollments/{enrollment_id}")
+def remove_enrollment(enrollment_id: int):
+    get_one("session_enrollments", "enrollment_id", enrollment_id)
+    execute(
+        database()
+        .table("session_enrollments")
+        .delete()
+        .eq("enrollment_id", enrollment_id)
+    )
+    return {"removed": True, "enrollment_id": enrollment_id}
 
 
 @app.get("/analytics/engagement")
@@ -903,7 +1080,7 @@ def monthly_report(month: str = Query(pattern=r"^\d{4}-\d{2}$")):
         execute(
             database()
             .table("residents")
-            .select("resident_id,name,room_number,bed_number")
+            .select("resident_id,chi_name,eng_name,room_number,bed_number")
             .in_("resident_id", resident_ids)
         )
         if resident_ids
@@ -916,7 +1093,7 @@ def monthly_report(month: str = Query(pattern=r"^\d{4}-\d{2}$")):
     writer = csv.writer(output)
     writer.writerow(
         [
-            "Date", "Start time", "Group", "Location", "Resident", "Room", "Bed",
+            "Date", "Start time", "Group", "Location", "Chinese name", "English name", "Room", "Bed",
             "Attendance", "Transfer type", "Transfer status", "Performance notes",
         ]
     )
@@ -932,7 +1109,8 @@ def monthly_report(month: str = Query(pattern=r"^\d{4}-\d{2}$")):
                 session.get("start_time", ""),
                 group.get("group_name", ""),
                 group.get("location", ""),
-                resident.get("name", ""),
+                resident.get("chi_name", ""),
+                resident.get("eng_name", ""),
                 resident.get("room_number", ""),
                 resident.get("bed_number", ""),
                 enrollment.get("attendance_status", ""),
